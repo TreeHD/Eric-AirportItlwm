@@ -3466,6 +3466,90 @@ iwx_prepare_card_hw(struct iwx_softc *sc)
     return ETIMEDOUT;
 }
 
+/*
+ * Experimental AX200 ASPM test. Delegate link programming to IOPCIFamily
+ * so both ends are configured in the correct order. No global PCI override.
+ * itlwm_aspm=0: upstream behavior; 1: L1 only; 2: L1 + supported L1SS (default).
+ */
+static bool
+iwx_ax200_experimental_aspm(struct iwx_softc *sc)
+{
+    IOPCIDevice *ep = sc->sc_pcitag;
+    if (ep->configRead16(kIOPCIConfigDeviceID) != 0x2723)
+        return false;
+    int mode = 2;
+    PE_parse_boot_argn("itlwm_aspm", &mode, sizeof(mode));
+    if (mode != 1 && mode != 2)
+        return false;
+
+    IOService *bridge = ep->getProvider();
+    IOPCIDevice *rp = bridge ?
+        OSDynamicCast(IOPCIDevice, bridge->getProvider()) : nullptr;
+    if (!rp || (rp->configRead32((UInt8)0x08) >> 16) != 0x0604) {
+        IOLog("itlwm: AX200 ASPM: upstream PCI bridge unavailable\n");
+        return false;
+    }
+    UInt8 rpCap = 0;
+    if (!rp->findPCICapability(0x10, &rpCap) || !rpCap ||
+        !(rp->configRead32((IOByteCount)(rpCap + 0x0c)) & (1U << 11)) ||
+        !(ep->configRead32((IOByteCount)(sc->sc_cap_off + 0x0c)) & (1U << 11))) {
+        IOLog("itlwm: AX200 ASPM: L1 not supported on both ends\n");
+        return false;
+    }
+
+    // L1 PM Substates extended capability ID 0x001e.
+    IOByteCount epSS = 0, rpSS = 0;
+    uint32_t bits = 0, control = 0;
+    bool haveSS = ep->extendedFindPCICapability(kIOPCIExpressL1PMSubstatesCapability, &epSS) &&
+                  rp->extendedFindPCICapability(kIOPCIExpressL1PMSubstatesCapability, &rpSS);
+    if (haveSS) {
+        uint32_t a = ep->configRead32(epSS + 4);
+        uint32_t b = rp->configRead32(rpSS + 4);
+        uint32_t common = a & b;
+        if (mode == 2 && (common & 0x10)) {
+            // ASPM L1.1 (bit 3); ASPM L1.2 (bit 2) additionally needs LTR.
+            bits = common & 0x08;
+            bool ltr = (ep->configRead16((IOByteCount)(sc->sc_cap_off + 0x28)) & 0x400) &&
+                       (rp->configRead16((IOByteCount)(rpCap + 0x28)) & 0x400);
+            unsigned sa = (a >> 16) & 3, sb = (b >> 16) & 3;
+            if (ltr && (common & 0x04) && sa < 3 && sb < 3) {
+                const unsigned units[] = {2, 10, 100};
+                unsigned pa = ((a >> 19) & 31) * units[sa];
+                unsigned pb = ((b >> 19) & 31) * units[sb];
+                unsigned ca = (a >> 8) & 255, cb = (b >> 8) & 255;
+                // Round up LTR threshold to a representable nanosecond value.
+                unsigned ns = (6 + (pa > pb ? pa : pb) + (ca > cb ? ca : cb)) * 1000;
+                unsigned scale = 0;
+                while (ns > 1023 && scale < 5) {
+                    ns = (ns + 31) / 32;
+                    ++scale;
+                }
+                if (ns <= 1023) {
+                    bits |= 0x04;
+                    control = (ns << 16) | (scale << 29);
+                }
+            }
+        }
+        // IOPCIFamily calculates Tcommonmode/Tpoweron and intersects capabilities.
+        // Explicit property on both link partners, without enabling PCI-PM L1SS.
+        control |= bits;
+        if (!ep->setProperty("pci-l1ss-enable", &control, sizeof(control)) ||
+            !rp->setProperty("pci-l1ss-enable", &control, sizeof(control))) {
+            IOLog("itlwm: AX200 ASPM: L1SS property setup failed\n");
+            return false;
+        }
+    }
+
+    IOReturn ret = ep->setASPMState(nullptr, PCI_PCIE_LCSR_ASPM_L1);
+    uint16_t ec = ep->configRead16((IOByteCount)(sc->sc_cap_off + PCI_PCIE_LCSR));
+    uint16_t rc = rp->configRead16((IOByteCount)(rpCap + PCI_PCIE_LCSR));
+    uint32_t es = haveSS ? ep->configRead32(epSS + 8) : 0;
+    uint32_t rs = haveSS ? rp->configRead32(rpSS + 8) : 0;
+    IOLog("itlwm: AX200 ASPM: mode=%d ret=0x%x link ep=0x%x rp=0x%x L1SS requested=0x%x ep=0x%x rp=0x%x\n",
+          mode, ret, ec, rc, bits, es & 0xf, rs & 0xf);
+    return ret == kIOReturnSuccess && (ec & rc & PCI_PCIE_LCSR_ASPM_L1);
+}
+
 void ItlIwx::
 iwx_apm_config(struct iwx_softc *sc)
 {
@@ -3479,11 +3563,11 @@ iwx_apm_config(struct iwx_softc *sc)
     IWX_SETBITS(sc, IWX_CSR_GIO_REG, IWX_CSR_GIO_REG_VAL_L0S_DISABLED);
     lctl = pci_conf_read(sc->sc_pct, sc->sc_pcitag,
                          sc->sc_cap_off + PCI_PCIE_LCSR);
-    /*
-     * Disable L0s and L1s in PCIE register because we don't support ASPM now.
-     */
-    lctl &= ~(PCI_PCIE_LCSR_ASPM_L0S | PCI_PCIE_LCSR_ASPM_L1);
-    pci_conf_write(sc->sc_pct, sc->sc_pcitag, sc->sc_cap_off + PCI_PCIE_LCSR, lctl);
+    if (!iwx_ax200_experimental_aspm(sc)) {
+        lctl &= ~(PCI_PCIE_LCSR_ASPM_L0S | PCI_PCIE_LCSR_ASPM_L1);
+        pci_conf_write(sc->sc_pct, sc->sc_pcitag,
+                       sc->sc_cap_off + PCI_PCIE_LCSR, lctl);
+    }
     lctl = pci_conf_read(sc->sc_pct, sc->sc_pcitag, sc->sc_cap_off + PCI_PCIE_LCSR);
     
     cap = pci_conf_read(sc->sc_pct, sc->sc_pcitag,
