@@ -2,7 +2,7 @@ name: BE200 Tahoe build
 
 on:
   push:
-    branches: [be200-tahoe]
+    branches: [be200-tahoe, ax200-aspm-test]
     paths:
       - 'itlwm/**'
       - 'itl80211/**'
@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: be200-tahoe-build
+  group: be200-tahoe-build-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -43,7 +43,7 @@ jobs:
         run: python3 scripts/prepare_tahoe_sdk.py
       - name: Build Sonoma through Golden Gate ABI variants
         env:
-          CONFIGURATION: ${{ inputs.configuration || 'Debug' }}
+          CONFIGURATION: ${{ inputs.configuration || 'Release' }}
         run: |
           set -euo pipefail
           mkdir -p logs artifacts
@@ -58,7 +58,11 @@ jobs:
             scripts/Collect-EricWirelessDiagnostics.command > "$collector"
           grep -qx "wireless_log_level=$collector_level" "$collector"
           chmod 755 "$collector"
-          for variant in Sonoma14.0 Sonoma14.4 Sequoia-15.2-15.3 Sequoia-15.4-and-later Tahoe-26.0-26.3 Tahoe-26.4-and-later GoldenGate; do
+          variants="Sonoma14.0 Sonoma14.4 Sequoia-15.2-15.3 Sequoia-15.4-and-later Tahoe-26.0-26.3 Tahoe-26.4-and-later GoldenGate"
+          if [[ "$GITHUB_REF_NAME" == ax200-aspm-test ]]; then
+            variants="Tahoe-26.4-and-later"
+          fi
+          for variant in $variants; do
             platform="${variant%%-*}"
             flags=()
             if [[ "$variant" == Tahoe-26.0-26.3 ]]; then
@@ -93,7 +97,7 @@ jobs:
       - name: Upload experimental build
         uses: actions/upload-artifact@v4
         with:
-          name: AirportItlwm-Sonoma-through-GoldenGate-${{ inputs.configuration || 'Debug' }}-${{ github.sha }}
+          name: AirportItlwm-Sonoma-through-GoldenGate-${{ inputs.configuration || 'Release' }}-${{ github.sha }}
           path: artifacts/
           retention-days: 7
           if-no-files-found: error
